@@ -1,4 +1,4 @@
 """PDF Signature Signer package."""
 
-__version__ = "0.2.1"
-__build__ = "flattened-save-stable"
+__version__ = "0.2.2"
+__build__ = "quick-save-ui-polish"

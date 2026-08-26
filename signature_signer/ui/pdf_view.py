@@ -51,7 +51,9 @@ class PDFPageWidget(QLabel):
         delete_action.setShortcut("Delete")
         delete_action.triggered.connect(self._delete_selected)
         self.addAction(delete_action)
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
+        # Right-click is used as a direct delete gesture, so do not show the
+        # default QAction context menu. The Delete-key QAction remains active.
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
 
     def set_page(self, pixmap: QPixmap, pdf_width: float, pdf_height: float, scale: float) -> None:
         self.setPixmap(pixmap)
@@ -107,6 +109,17 @@ class PDFPageWidget(QLabel):
     def mousePressEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
         hit = self._hit_test(pos)
+
+        if event.button() == Qt.MouseButton.RightButton:
+            if hit is not None:
+                self.deleteRequested.emit(hit.id)
+            event.accept()
+            return
+
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+
         if hit is not None:
             self.selected_stamp_id = hit.id
             self.stampSelected.emit(hit.id)
@@ -128,7 +141,7 @@ class PDFPageWidget(QLabel):
         super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
-        if self.placing_enabled:
+        if self.placing_enabled and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             step = 1 if event.angleDelta().y() > 0 else -1
             self.scaleAdjustRequested.emit(step)
             self.preview_rect = self._preview_rect_for_widget_pos(self.last_mouse_pos)
@@ -136,6 +149,11 @@ class PDFPageWidget(QLabel):
             event.accept()
             return
         super().wheelEvent(event)
+
+    def clear_preview(self) -> None:
+        if self.preview_rect is not None:
+            self.preview_rect = None
+            self.update()
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
@@ -273,10 +291,16 @@ class PDFView(QScrollArea):
             widget.stampSelected.connect(self.stampSelected)
             widget.deleteRequested.connect(self.deleteRequested)
             widget.scaleAdjustRequested.connect(self.scaleAdjustRequested)
-            widget.previewPositionChanged.connect(self.previewPositionChanged)
+            widget.previewPositionChanged.connect(self._on_preview_position_changed)
             self.layout.addWidget(widget, alignment=Qt.AlignmentFlag.AlignHCenter)
             self.page_widgets.append(widget)
         self.layout.addStretch(1)
+
+    def _on_preview_position_changed(self, page_index: int, pdf_x: float, pdf_y: float) -> None:
+        for widget in self.page_widgets:
+            if widget.page_index != page_index:
+                widget.clear_preview()
+        self.previewPositionChanged.emit(page_index, pdf_x, pdf_y)
 
     def update_page_stamps(self, page_index: int, stamps: list[PlacedStamp], selected_stamp_id: int | None, placing_enabled: bool) -> None:
         if 0 <= page_index < len(self.page_widgets):
@@ -297,5 +321,8 @@ class PDFView(QScrollArea):
             widget.set_preview_payload(kind, text, image_path, rotation)
 
     def set_preview_position_pdf(self, page_index: int, pdf_x: float, pdf_y: float) -> None:
-        if 0 <= page_index < len(self.page_widgets):
-            self.page_widgets[page_index].set_preview_position_pdf(pdf_x, pdf_y)
+        for widget in self.page_widgets:
+            if widget.page_index == page_index:
+                widget.set_preview_position_pdf(pdf_x, pdf_y)
+            else:
+                widget.clear_preview()

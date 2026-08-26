@@ -21,12 +21,12 @@ This app is built for that exact job.
 - Opens PDFs from a CLI argument or file picker
 - Scrollable multi-page PDF view
 - Live signature preview under cursor
-- Resize signature with a slider or mouse wheel while placing
+- Resize signature with a slider or Ctrl+mouse wheel while placing; plain mouse wheel scrolls the document
 - Rotate the stamp in 90° steps if a PDF or image orientation is odd
 - Uses a flattened save engine: each output page is rendered as pixels, stamps are drawn into those pixels, and the result is saved as a new image-backed PDF page. This trades selectable text for reliability: the saved PDF should match the visible preview instead of depending on PDF image-transform behavior.
 - Drag placed signatures before saving
-- Delete selected signatures before saving
-- Save As by default, overwrite only with confirmation
+- Delete placed signatures with right-click or the Delete key
+- Save directly beside the source as `filename-signed.pdf`, Save As when you want to choose a path, or overwrite only with confirmation
 
 ## Quick Start
 

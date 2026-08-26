@@ -28,6 +28,10 @@ from ..pdf_service import PDFDocumentService
 from .pdf_view import PDFView
 
 
+def default_signed_path(source: Path) -> Path:
+    return source.with_name(f"{source.stem}-signed{source.suffix}")
+
+
 class TextStampSettingsDialog(QDialog):
     def __init__(self, config: AppConfig, parent=None) -> None:
         super().__init__(parent)
@@ -112,6 +116,10 @@ class MainWindow(QMainWindow):
         open_button = QPushButton("Open")
         open_button.clicked.connect(self.open_pdf_dialog)
         toolbar.addWidget(open_button)
+
+        save_button = QPushButton("Save")
+        save_button.clicked.connect(self.save_default)
+        toolbar.addWidget(save_button)
 
         save_as_button = QPushButton("Save As")
         save_as_button.clicked.connect(self.save_as)
@@ -394,11 +402,19 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "No PDF", "Open a PDF first.")
             return
         source = Path(self.state.pdf_path)
-        default_name = source.with_name(f"{source.stem}-signed{source.suffix}")
+        default_name = default_signed_path(source)
         path, _ = QFileDialog.getSaveFileName(self, "Save signed PDF", str(default_name), "PDF Files (*.pdf)")
         if not path:
             return
         self._save_to_path(path)
+
+    def save_default(self) -> None:
+        if not self.state.pdf_path:
+            QMessageBox.information(self, "No PDF", "Open a PDF first.")
+            return
+        source = Path(self.state.pdf_path)
+        default_path = default_signed_path(source)
+        self._save_to_path(str(default_path))
 
     def save_overwrite(self) -> None:
         if not self.state.pdf_path:
