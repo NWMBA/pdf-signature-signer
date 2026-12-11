@@ -9,8 +9,16 @@ from tempfile import NamedTemporaryFile
 import fitz
 
 from .models import PlacedStamp
+from .pdf_geometry import displayed_rect_to_pdf_rect
 
 FLATTEN_SCALE = 3.0
+OVERLAY_SCALE = 3.0
+
+SAVE_MODE_KEEP_TEXT = "keep_text"
+SAVE_MODE_FLATTEN = "flatten"
+SAVE_MODES = (SAVE_MODE_KEEP_TEXT, SAVE_MODE_FLATTEN)
+
+_METADATA_KEYS = ("title", "author", "subject", "keywords", "creator", "producer", "creationDate", "modDate")
 
 
 # Signature boxes are fitted inside this box (PDF points, before stamp scale),
@@ -185,10 +193,16 @@ def _flatten_page_to_png_bytes(page: fitz.Page, stamps: list[PlacedStamp], scale
     The saved PDF becomes image-only, but it is robust: the output is literally
     the rendered page plus the same stamp pixels the GUI preview draws.
     """
-    from PyQt6.QtGui import QPainter
-
     pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
     image = _pixmap_to_qimage(pix)
+    _paint_stamps(image, stamps, scale)
+    return _qimage_to_png_bytes(image)
+
+
+def _paint_stamps(image, stamps: list[PlacedStamp], scale: float) -> None:
+    """Draw stamps (in displayed-page PDF points) onto a QImage at `scale` px/pt."""
+    from PyQt6.QtGui import QPainter
+
     painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
@@ -201,7 +215,96 @@ def _flatten_page_to_png_bytes(page: fitz.Page, stamps: list[PlacedStamp], scale
                 _draw_text_stamp(painter, stamp, scale)
     finally:
         painter.end()
+
+
+def _stamp_overlay_png_bytes(
+    displayed_rect: fitz.Rect, rotation: int, stamps: list[PlacedStamp], scale: float = OVERLAY_SCALE
+) -> bytes:
+    """Transparent full-page stamp layer in the page's *unrotated* orientation.
+
+    Stamps are drawn exactly as the viewer shows them (displayed orientation),
+    then the whole layer is turned back by the page's /Rotate in Qt, so that
+    when a PDF viewer applies /Rotate again the stamps land where they were
+    placed, upright.
+    """
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QImage, QTransform
+
+    image = QImage(
+        max(1, round(displayed_rect.width * scale)),
+        max(1, round(displayed_rect.height * scale)),
+        QImage.Format.Format_ARGB32_Premultiplied,
+    )
+    image.fill(Qt.GlobalColor.transparent)
+    _paint_stamps(image, stamps, scale)
+    if rotation % 360:
+        image = image.transformed(QTransform().rotate(-(rotation % 360)))
     return _qimage_to_png_bytes(image)
+
+
+def _build_flattened(source: fitz.Document, stamps_by_page: dict[int, list[PlacedStamp]]) -> fitz.Document:
+    output = fitz.open()
+    for page_index, source_page in enumerate(source):
+        output_page = output.new_page(width=source_page.rect.width, height=source_page.rect.height)
+        page_png = _flatten_page_to_png_bytes(source_page, stamps_by_page[page_index])
+        output_page.insert_image(output_page.rect, stream=page_png, keep_proportion=False, overlay=True)
+    return output
+
+
+def _build_keep_text(source: fitz.Document, stamps_by_page: dict[int, list[PlacedStamp]]) -> fitz.Document:
+    """Rebuild every page so stamps never inherit the source page's quirks.
+
+    Appending stamps to the original page content is what used to save
+    signatures upside down: some exporters (e.g. Google Docs) leave a flipped
+    transform active at the end of the page content, and /Rotate makes
+    insert_image place and turn things differently across PyMuPDF versions.
+
+    Instead, each output page is a fresh, unrotated page that shows the source
+    page as a sealed Form XObject (its transforms cannot leak out), with a
+    transparent stamp layer on top. All of that happens with rotation 0; the
+    source's /Rotate is applied to the new page last, as plain metadata.
+    Text stays vector and selectable. Annotations and form fields are baked
+    into page content first, since Form XObjects cannot carry them.
+    """
+    source.bake(annots=True, widgets=True)
+    output = fitz.open()
+    pending_links: list[tuple[int, dict]] = []
+    for page_index, source_page in enumerate(source):
+        rotation = source_page.rotation
+        displayed_rect = fitz.Rect(source_page.rect)
+        # get_links() reports displayed (rotated) coordinates while
+        # insert_link() takes unrotated ones, so convert explicitly.
+        for link in source_page.get_links():
+            link.pop("xref", None)
+            link.pop("id", None)
+            link["from"] = displayed_rect_to_pdf_rect(source_page, link["from"])
+            pending_links.append((page_index, link))
+        # Work in unrotated space. `source` is a private in-memory copy.
+        source_page.set_rotation(0)
+        output_page = output.new_page(width=source_page.rect.width, height=source_page.rect.height)
+        output_page.show_pdf_page(output_page.rect, source, page_index)
+
+        page_stamps = stamps_by_page.get(page_index)
+        if page_stamps:
+            overlay = _stamp_overlay_png_bytes(displayed_rect, rotation, page_stamps)
+            output_page.insert_image(output_page.rect, stream=overlay, keep_proportion=False, overlay=True)
+        output_page.set_rotation(rotation)
+
+    # Links are added once every page exists, so links to later pages resolve.
+    for page_index, link in pending_links:
+        try:
+            output[page_index].insert_link(link)
+        except Exception:
+            pass  # a malformed link is not worth failing the save
+
+    try:
+        output.set_toc(source.get_toc(simple=True))
+    except Exception:
+        pass
+    metadata = {key: value for key, value in (source.metadata or {}).items() if key in _METADATA_KEYS and value}
+    if metadata:
+        output.set_metadata(metadata)
+    return output
 
 
 class PDFDocumentService:
@@ -239,25 +342,27 @@ class PDFDocumentService:
         pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
         return QPixmap.fromImage(_pixmap_to_qimage(pix))
 
-    def save_with_stamps(self, output_path: str, stamps: list[PlacedStamp]) -> None:
+    def save_with_stamps(
+        self, output_path: str, stamps: list[PlacedStamp], mode: str = SAVE_MODE_KEEP_TEXT
+    ) -> None:
         if not self.path:
             raise ValueError("No PDF open")
+        if mode not in SAVE_MODES:
+            raise ValueError(f"Unknown save mode: {mode}")
 
         source_path = Path(self.path).resolve()
         target_path = Path(output_path).resolve()
         overwriting_original = source_path == target_path
         temp_output: Path | None = None
         source = fitz.open(source_path)
-        flattened = fitz.open()
+        output: fitz.Document | None = None
         stamps_by_page: dict[int, list[PlacedStamp]] = defaultdict(list)
         for stamp in stamps:
             stamps_by_page[stamp.page_index].append(stamp)
 
         try:
-            for page_index, source_page in enumerate(source):
-                output_page = flattened.new_page(width=source_page.rect.width, height=source_page.rect.height)
-                page_png = _flatten_page_to_png_bytes(source_page, stamps_by_page[page_index])
-                output_page.insert_image(output_page.rect, stream=page_png, keep_proportion=False, overlay=True)
+            build = _build_keep_text if mode == SAVE_MODE_KEEP_TEXT else _build_flattened
+            output = build(source, stamps_by_page)
 
             if overwriting_original:
                 with NamedTemporaryFile(
@@ -267,18 +372,19 @@ class PDFDocumentService:
                     delete=False,
                 ) as temp_file:
                     temp_output = Path(temp_file.name)
-                flattened.save(temp_output, garbage=4, deflate=True)
+                output.save(temp_output, garbage=4, deflate=True)
                 # NamedTemporaryFile is created 0600; keep the original's permissions.
                 os.chmod(temp_output, source_path.stat().st_mode & 0o7777)
             else:
                 target_path.parent.mkdir(parents=True, exist_ok=True)
-                flattened.save(target_path, garbage=4, deflate=True)
+                output.save(target_path, garbage=4, deflate=True)
         except BaseException:
             if temp_output is not None:
                 temp_output.unlink(missing_ok=True)
             raise
         finally:
-            flattened.close()
+            if output is not None:
+                output.close()
             source.close()
 
         if overwriting_original and temp_output is not None:

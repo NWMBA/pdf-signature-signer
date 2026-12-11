@@ -315,3 +315,150 @@ def test_save_with_stamps_can_overwrite_original_without_incremental_error(tmp_p
     doc = fitz.open(pdf_path)
     assert len(doc[0].get_images(full=True)) == 1
     doc.close()
+
+
+# --- keep-text save mode -----------------------------------------------------
+
+
+def _stamp_at(x: float, y: float, signature_path: Path) -> PlacedStamp:
+    return PlacedStamp(0, x, y, 120, 40, "signature", image_path=str(signature_path), id=1)
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+@pytest.mark.parametrize("leaky", [False, True])
+def test_keep_text_save_matches_flattened_output(tmp_path: Path, rotation: int, leaky: bool) -> None:
+    """The vector save must look exactly like the flattened save (the reference)."""
+    _skip_without_qt_image_support()
+    pdf_path = tmp_path / "source.pdf"
+    signature_path = tmp_path / "signature.png"
+    if leaky:
+        _write_leaky_transform_pdf(pdf_path)
+        doc = fitz.open(pdf_path)
+        doc[0].set_rotation(rotation)
+        doc.saveIncr()
+        doc.close()
+    else:
+        _write_rotated_pdf(pdf_path, rotation=rotation)
+    _write_test_signature(signature_path)
+
+    service = PDFDocumentService()
+    service.open(str(pdf_path))
+    width, height = service.page_size(0)
+    stamps = [_stamp_at(40, height - 100, signature_path)]
+    service.save_with_stamps(str(tmp_path / "keep.pdf"), stamps, mode="keep_text")
+    service.save_with_stamps(str(tmp_path / "flat.pdf"), stamps, mode="flatten")
+    service.close()
+
+    keep, flat = fitz.open(tmp_path / "keep.pdf"), fitz.open(tmp_path / "flat.pdf")
+    assert keep[0].rect == flat[0].rect
+    a = keep[0].get_pixmap(alpha=False)
+    b = flat[0].get_pixmap(alpha=False)
+    differing_channels = sum(1 for x, y in zip(a.samples, b.samples) if abs(x - y) > 60)
+    assert differing_channels / len(a.samples) < 0.005
+
+    # And the signature reads the right way round where it was placed.
+    red_left, red_right, red_top, red_bottom = _count_red_edges(a, 40, int(height) - 100, 160, int(height) - 60)
+    assert red_left > red_right
+    assert red_bottom > red_top
+    keep.close()
+    flat.close()
+
+
+def test_keep_text_save_preserves_selectable_text_and_size(tmp_path: Path) -> None:
+    _skip_without_qt_image_support()
+    pdf_path = tmp_path / "source.pdf"
+    signature_path = tmp_path / "signature.png"
+    _write_rotated_pdf(pdf_path, rotation=90)
+    _write_test_signature(signature_path)
+
+    service = PDFDocumentService()
+    service.open(str(pdf_path))
+    service.save_with_stamps(str(tmp_path / "keep.pdf"), [_stamp_at(60, 60, signature_path)])
+    service.close()
+
+    doc = fitz.open(tmp_path / "keep.pdf")
+    assert "Top marker" in doc[0].get_text()
+    assert doc[0].rotation == 90
+    assert (tmp_path / "keep.pdf").stat().st_size < 200_000
+    doc.close()
+
+
+def test_keep_text_save_bakes_form_fields_and_keeps_links_and_toc(tmp_path: Path) -> None:
+    _skip_without_qt_image_support()
+    pdf_path = tmp_path / "form.pdf"
+    signature_path = tmp_path / "signature.png"
+    _write_test_signature(signature_path)
+
+    doc = fitz.open()
+    doc.new_page(width=612, height=792)
+    doc.new_page(width=612, height=792)
+    page, second = doc[0], doc[1]
+    widget = fitz.Widget()
+    widget.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+    widget.field_name = "city"
+    widget.field_value = "Filled Value"
+    widget.rect = fitz.Rect(60, 100, 300, 130)
+    page.add_widget(widget)
+    page.insert_link({"kind": fitz.LINK_GOTO, "from": fitz.Rect(60, 200, 200, 220), "page": 1})
+    second.insert_text((60, 60), "Second page")
+    doc.set_toc([[1, "Start", 1], [1, "Second", 2]])
+    doc.set_metadata({"title": "Contract"})
+    doc.save(pdf_path)
+    doc.close()
+
+    service = PDFDocumentService()
+    service.open(str(pdf_path))
+    service.save_with_stamps(str(tmp_path / "keep.pdf"), [_stamp_at(300, 600, signature_path)])
+    service.close()
+
+    out = fitz.open(tmp_path / "keep.pdf")
+    assert "Filled Value" in out[0].get_text()
+    links = out[0].get_links()
+    assert len(links) == 1 and links[0]["page"] == 1
+    assert links[0]["from"] == fitz.Rect(60, 200, 200, 220)
+    assert out.get_toc() == [[1, "Start", 1], [1, "Second", 2]]
+    assert out.metadata["title"] == "Contract"
+    out.close()
+
+
+def test_flatten_mode_is_image_only(tmp_path: Path) -> None:
+    _skip_without_qt_image_support()
+    pdf_path = tmp_path / "source.pdf"
+    signature_path = tmp_path / "signature.png"
+    _write_rotated_pdf(pdf_path, rotation=0)
+    _write_test_signature(signature_path)
+
+    service = PDFDocumentService()
+    service.open(str(pdf_path))
+    service.save_with_stamps(str(tmp_path / "flat.pdf"), [_stamp_at(60, 60, signature_path)], mode="flatten")
+    service.close()
+
+    doc = fitz.open(tmp_path / "flat.pdf")
+    assert doc[0].get_text().strip() == ""
+    doc.close()
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_keep_text_save_keeps_link_positions_on_rotated_cropped_pages(tmp_path: Path, rotation: int) -> None:
+    _skip_without_qt_image_support()
+    pdf_path = tmp_path / "links.pdf"
+    doc = fitz.open()
+    doc.new_page()
+    doc.new_page()
+    doc[0].insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(60, 200, 200, 220), "uri": "https://example.com"})
+    doc[0].insert_link({"kind": fitz.LINK_GOTO, "from": fitz.Rect(60, 300, 200, 320), "page": 1})
+    doc[0].set_cropbox(fitz.Rect(30, 40, 560, 800))
+    doc[0].set_rotation(rotation)
+    doc.save(pdf_path)
+    doc.close()
+
+    service = PDFDocumentService()
+    service.open(str(pdf_path))
+    service.save_with_stamps(str(tmp_path / "out.pdf"), [])
+    service.close()
+
+    def links(path: Path) -> list:
+        with fitz.open(path) as d:
+            return [(link["from"], link.get("uri"), link.get("page")) for link in d[0].get_links()]
+
+    assert links(tmp_path / "out.pdf") == links(pdf_path)

@@ -25,7 +25,14 @@ from PyQt6.QtWidgets import (
 from .. import __build__, __version__
 from ..config import ConfigManager
 from ..models import AppConfig, DocumentState, PlacedStamp
-from ..pdf_service import PDFDocumentService, signature_stamp_size, text_stamp_size
+from ..pdf_service import (
+    SAVE_MODE_FLATTEN,
+    SAVE_MODE_KEEP_TEXT,
+    SAVE_MODES,
+    PDFDocumentService,
+    signature_stamp_size,
+    text_stamp_size,
+)
 from .pdf_view import PDFView
 
 
@@ -87,6 +94,8 @@ class MainWindow(QMainWindow):
         self.preview_pdf_x: float | None = None
         self.preview_pdf_y: float | None = None
         self.current_mode = self.MODE_SIGNATURE
+        if self.config.save_mode not in SAVE_MODES:
+            self.config.save_mode = SAVE_MODE_KEEP_TEXT
         self.dirty = False
         self._update_window_title()
         self.resize(self.config.window_width, self.config.window_height)
@@ -176,6 +185,19 @@ class MainWindow(QMainWindow):
         self.rotate_button = QPushButton(f"Rotate: {self.stamp_rotation}°")
         self.rotate_button.clicked.connect(self.rotate_stamp)
         toolbar.addWidget(self.rotate_button)
+
+        toolbar.addSeparator()
+        toolbar.addWidget(QLabel("Save mode"))
+        self.save_mode_selector = QComboBox()
+        self.save_mode_selector.addItem("Keep text", SAVE_MODE_KEEP_TEXT)
+        self.save_mode_selector.addItem("Image only", SAVE_MODE_FLATTEN)
+        self.save_mode_selector.setToolTip(
+            "Keep text: original pages stay vector, text stays selectable, small files.\n"
+            "Image only: every page is saved as a picture (larger, no selectable text)."
+        )
+        self.save_mode_selector.setCurrentIndex(SAVE_MODES.index(self.config.save_mode))
+        self.save_mode_selector.currentIndexChanged.connect(self.on_save_mode_changed)
+        toolbar.addWidget(self.save_mode_selector)
 
         toolbar.addSeparator()
         self.mode_button = QPushButton("Placement: On")
@@ -283,6 +305,10 @@ class MainWindow(QMainWindow):
         self._push_preview_size_to_view()
         self._push_preview_payload_to_view()
         self.status_label.setText(f"Mode: {self.current_mode.title()}")
+
+    def on_save_mode_changed(self) -> None:
+        self.config.save_mode = self.save_mode_selector.currentData()
+        self.config_manager.save(self.config)
 
     def open_pdf_dialog(self) -> None:
         start_dir = self.config.last_open_dir or str(Path.home())
@@ -483,14 +509,30 @@ class MainWindow(QMainWindow):
 
     def _save_to_path(self, path: str) -> bool:
         overwriting = Path(path).resolve() == Path(self.state.pdf_path).resolve()
+        mode = self.config.save_mode
         try:
-            self.pdf_service.save_with_stamps(path, self.state.stamps)
+            self.pdf_service.save_with_stamps(path, self.state.stamps, mode)
         except Exception as exc:
-            QMessageBox.critical(self, "Save failed", str(exc))
-            if overwriting:
-                # The service reopens the file even on failure; make sure the view matches it.
-                self.render_document()
-            return False
+            retried = False
+            if mode == SAVE_MODE_KEEP_TEXT:
+                response = QMessageBox.question(
+                    self,
+                    "Save failed",
+                    f"Could not save with text kept:\n{exc}\n\nSave as image-only instead?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if response == QMessageBox.StandardButton.Yes:
+                    try:
+                        self.pdf_service.save_with_stamps(path, self.state.stamps, SAVE_MODE_FLATTEN)
+                        retried = True
+                    except Exception as flatten_exc:
+                        exc = flatten_exc
+            if not retried:
+                QMessageBox.critical(self, "Save failed", str(exc))
+                if overwriting:
+                    # The service reopens the file even on failure; make sure the view matches it.
+                    self.render_document()
+                return False
 
         if overwriting:
             # The stamps are now part of the open PDF. Keeping them as editable

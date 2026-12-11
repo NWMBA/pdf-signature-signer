@@ -23,10 +23,15 @@ This app is built for that exact job.
 - Live signature preview under cursor
 - Resize signature with a slider or Ctrl+mouse wheel while placing; plain mouse wheel scrolls the document
 - Rotate the stamp in 90° steps if a PDF or image orientation is odd
-- Uses a flattened save engine: each output page is rendered as pixels, stamps are drawn into those pixels, and the result is saved as a new image-backed PDF page. This trades selectable text for reliability: the saved PDF should match the visible preview instead of depending on PDF image-transform behavior.
-- Drag placed signatures before saving
-- Delete placed signatures with right-click or the Delete key
+- Two save modes (toolbar **Save mode** selector):
+  - **Keep text** (default): each page is rebuilt as a clean page that embeds the original page as a sealed, vector form, with the stamps on a transparent layer above it. Text stays selectable and searchable, files stay small, and links, bookmarks and metadata are kept. Form fields and annotations are baked into the page (no longer editable). Because stamps never touch the original page's content stream or rotation, PDFs with leftover flip transforms (e.g. Google Docs exports) or `/Rotate` no longer save signatures upside down.
+  - **Image only**: every page is rendered to pixels with the stamps drawn in. Larger files, no selectable text; kept as a fallback for PDFs that fail to save in Keep text mode.
+- Stamp boxes fit their content: text stamps hug the text, signature stamps keep the PNG's aspect ratio
+- Shift+click places a stamp even on top of an existing one
+- Drag placed stamps before saving
+- Delete placed stamps with right-click, or select one and press Delete/Backspace
 - Save directly beside the source as `filename-signed.pdf`, Save As when you want to choose a path, or overwrite only with confirmation
+- Warns before closing or opening another PDF with unsaved stamps
 
 ## Quick Start
 

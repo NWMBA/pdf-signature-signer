@@ -14,6 +14,7 @@ class AppConfig:
     last_open_dir: str = str(Path.home())
     default_scale: float = 1.0
     stamp_rotation: int = 0
+    save_mode: str = "keep_text"  # "keep_text" (vector, selectable text) or "flatten" (image-only)
     wheel_scale_step: float = 0.1
     window_width: int = 1200
     window_height: int = 900
