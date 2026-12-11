@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -11,6 +13,15 @@ from .models import PlacedStamp
 FLATTEN_SCALE = 3.0
 
 
+# Signature boxes are fitted inside this box (PDF points, before stamp scale),
+# keeping the signature image's own aspect ratio.
+SIGNATURE_BOX_WIDTH = 140.0
+SIGNATURE_BOX_HEIGHT = 60.0
+TEXT_STAMP_HEIGHT = 26.0
+TEXT_FONT_RATIO = 0.58
+TEXT_PADDING_RATIO = 0.3
+
+
 def signature_image_bytes_for_pdf(image_path: str, rotation: int = 0) -> bytes:
     """Return PNG bytes for both preview and flattened PDF output.
 
@@ -19,7 +30,44 @@ def signature_image_bytes_for_pdf(image_path: str, rotation: int = 0) -> bytes:
     as the single source of truth for image decoding, including orientation
     metadata from files created by phones or scanners. Manual stamp rotation is
     still baked in explicitly so the Rotate button remains predictable.
+
+    Results are cached per (path, rotation, file mtime) because the viewer
+    calls this on every repaint.
     """
+    return _load_signature(image_path, rotation % 360, os.stat(image_path).st_mtime_ns)[0]
+
+
+def signature_pixel_size(image_path: str, rotation: int = 0) -> tuple[int, int]:
+    """Pixel (width, height) of the signature image after orientation and rotation."""
+    _, width, height = _load_signature(image_path, rotation % 360, os.stat(image_path).st_mtime_ns)
+    return width, height
+
+
+def signature_stamp_size(image_path: str, scale: float, rotation: int = 0) -> tuple[float, float]:
+    """Stamp size in PDF points that matches the signature's aspect ratio.
+
+    The unrotated image is fitted inside SIGNATURE_BOX_* x scale; a 90/270
+    rotation swaps the resulting width and height so the stamp turns with the
+    image instead of squashing it.
+    """
+    max_w = SIGNATURE_BOX_WIDTH * scale
+    max_h = SIGNATURE_BOX_HEIGHT * scale
+    try:
+        px_w, px_h = signature_pixel_size(image_path, 0)
+    except (OSError, ValueError):
+        px_w, px_h = 0, 0
+    if px_w <= 0 or px_h <= 0:
+        width, height = max_w, max_w * 0.35
+    else:
+        fit = min(max_w / px_w, max_h / px_h)
+        width, height = px_w * fit, px_h * fit
+    if rotation % 180 == 90:
+        width, height = height, width
+    return width, height
+
+
+@lru_cache(maxsize=16)
+def _load_signature(image_path: str, rotation: int, _mtime_ns: int) -> tuple[bytes, int, int]:
     try:
         from PyQt6.QtCore import QByteArray, QBuffer, QIODevice
         from PyQt6.QtGui import QImageReader, QTransform
@@ -27,9 +75,9 @@ def signature_image_bytes_for_pdf(image_path: str, rotation: int = 0) -> bytes:
         # Headless test/container environments may lack desktop libraries needed
         # by QtGui. The desktop app itself requires Qt; this fallback keeps the
         # non-GUI PDF tests runnable there.
-        if rotation % 360:
+        if rotation:
             raise
-        return Path(image_path).read_bytes()
+        return Path(image_path).read_bytes(), 0, 0
 
     reader = QImageReader(image_path)
     reader.setAutoTransform(True)
@@ -37,9 +85,8 @@ def signature_image_bytes_for_pdf(image_path: str, rotation: int = 0) -> bytes:
     if image.isNull():
         raise ValueError(f"Could not read signature image: {image_path}")
 
-    normalized_rotation = rotation % 360
-    if normalized_rotation:
-        image = image.transformed(QTransform().rotate(normalized_rotation))
+    if rotation:
+        image = image.transformed(QTransform().rotate(rotation))
 
     data = QByteArray()
     buffer = QBuffer(data)
@@ -48,7 +95,28 @@ def signature_image_bytes_for_pdf(image_path: str, rotation: int = 0) -> bytes:
     if not image.save(buffer, "PNG"):
         raise ValueError("Could not encode signature image for PDF output")
     buffer.close()
-    return bytes(data)
+    return bytes(data), image.width(), image.height()
+
+
+def text_stamp_font(pixel_size: float):
+    from PyQt6.QtGui import QFont
+
+    font = QFont("Helvetica")
+    font.setPixelSize(max(1, round(pixel_size)))
+    return font
+
+
+def text_stamp_size(text: str, scale: float) -> tuple[float, float]:
+    """Stamp size in PDF points that hugs the text instead of a fixed wide box."""
+    from PyQt6.QtGui import QFontMetricsF
+
+    height = TEXT_STAMP_HEIGHT * scale
+    # Measure at a large reference size and scale down for stable metrics.
+    reference = 100.0
+    advance = QFontMetricsF(text_stamp_font(reference)).horizontalAdvance(text or " ")
+    font_size = height * TEXT_FONT_RATIO
+    width = advance * font_size / reference + height * TEXT_PADDING_RATIO
+    return width, height
 
 
 def _qimage_to_png_bytes(image) -> bytes:
@@ -89,18 +157,25 @@ def _draw_signature_stamp(painter, stamp: PlacedStamp, scale: float) -> None:
     painter.drawImage(target, signature)
 
 
-def _draw_text_stamp(painter, stamp: PlacedStamp, scale: float) -> None:
+def draw_text_stamp(painter, rect, text: str, color: str = "#000000") -> None:
+    """Draw a text stamp into a rect in device pixels (shared by preview and save)."""
     from PyQt6.QtCore import QRectF, Qt
-    from PyQt6.QtGui import QColor, QFont
+    from PyQt6.QtGui import QColor
 
     painter.save()
-    painter.setPen(QColor("#000000"))
-    font = QFont("Helvetica")
-    font.setPixelSize(max(10, int(stamp.height * scale * 0.58)))
-    painter.setFont(font)
-    rect = QRectF(stamp.x * scale, stamp.y * scale, stamp.width * scale, stamp.height * scale)
-    painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, stamp.text)
+    painter.setPen(QColor(color))
+    painter.setFont(text_stamp_font(rect.height() * TEXT_FONT_RATIO))
+    pad = rect.height() * TEXT_PADDING_RATIO / 2
+    inner = QRectF(rect.x() + pad, rect.y(), max(0.0, rect.width() - pad), rect.height())
+    painter.drawText(inner, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
     painter.restore()
+
+
+def _draw_text_stamp(painter, stamp: PlacedStamp, scale: float) -> None:
+    from PyQt6.QtCore import QRectF
+
+    rect = QRectF(stamp.x * scale, stamp.y * scale, stamp.width * scale, stamp.height * scale)
+    draw_text_stamp(painter, rect, stamp.text)
 
 
 def _flatten_page_to_png_bytes(page: fitz.Page, stamps: list[PlacedStamp], scale: float = FLATTEN_SCALE) -> bytes:
@@ -136,10 +211,12 @@ class PDFDocumentService:
 
     def open(self, path: str) -> None:
         self.close()
-        self.doc = fitz.open(path)
-        self.path = path
-        if self.doc.needs_pass:
+        doc = fitz.open(path)
+        if doc.needs_pass:
+            doc.close()
             raise ValueError("Password-protected PDFs are not supported in this MVP.")
+        self.doc = doc
+        self.path = path
 
     def close(self) -> None:
         if self.doc is not None:
@@ -191,9 +268,15 @@ class PDFDocumentService:
                 ) as temp_file:
                     temp_output = Path(temp_file.name)
                 flattened.save(temp_output, garbage=4, deflate=True)
+                # NamedTemporaryFile is created 0600; keep the original's permissions.
+                os.chmod(temp_output, source_path.stat().st_mode & 0o7777)
             else:
                 target_path.parent.mkdir(parents=True, exist_ok=True)
                 flattened.save(target_path, garbage=4, deflate=True)
+        except BaseException:
+            if temp_output is not None:
+                temp_output.unlink(missing_ok=True)
+            raise
         finally:
             flattened.close()
             source.close()
@@ -202,8 +285,13 @@ class PDFDocumentService:
             if self.doc is not None:
                 self.doc.close()
                 self.doc = None
-            temp_output.replace(source_path)
-            self.doc = fitz.open(source_path)
+            try:
+                temp_output.replace(source_path)
+            except OSError:
+                temp_output.unlink(missing_ok=True)
+                raise
+            finally:
+                self.doc = fitz.open(source_path)
             self.path = str(source_path)
 
     def _page(self, page_index: int) -> fitz.Page:

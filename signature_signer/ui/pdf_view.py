@@ -1,14 +1,30 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
-from pathlib import Path
+from functools import lru_cache
 
 from PyQt6.QtCore import QPointF, QRectF, QSizeF, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QFont, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
+from PyQt6.QtGui import QColor, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
 from PyQt6.QtWidgets import QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
 from ..models import PlacedStamp
-from ..pdf_service import signature_image_bytes_for_pdf
+from ..pdf_service import draw_text_stamp, signature_image_bytes_for_pdf
+
+
+@lru_cache(maxsize=16)
+def _signature_pixmap(image_path: str, rotation: int, _mtime_ns: int) -> QPixmap:
+    pix = QPixmap()
+    pix.loadFromData(signature_image_bytes_for_pdf(image_path, rotation), "PNG")
+    return pix
+
+
+def signature_pixmap(image_path: str, rotation: int) -> QPixmap | None:
+    try:
+        pix = _signature_pixmap(image_path, rotation % 360, os.stat(image_path).st_mtime_ns)
+    except (OSError, ValueError):
+        return None
+    return None if pix.isNull() else pix
 
 
 @dataclass
@@ -47,12 +63,8 @@ class PDFPageWidget(QLabel):
         self.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
-        delete_action = QAction(self)
-        delete_action.setShortcut("Delete")
-        delete_action.triggered.connect(self._delete_selected)
-        self.addAction(delete_action)
-        # Right-click is used as a direct delete gesture, so do not show the
-        # default QAction context menu. The Delete-key QAction remains active.
+        # Right-click is used as a direct delete gesture, so do not show a
+        # context menu. The Delete key is a window-level shortcut (MainWindow).
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
 
     def set_page(self, pixmap: QPixmap, pdf_width: float, pdf_height: float, scale: float) -> None:
@@ -108,9 +120,9 @@ class PDFPageWidget(QLabel):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
-        hit = self._hit_test(pos)
 
         if event.button() == Qt.MouseButton.RightButton:
+            hit = self._hit_test(pos)
             if hit is not None:
                 self.deleteRequested.emit(hit.id)
             event.accept()
@@ -120,6 +132,8 @@ class PDFPageWidget(QLabel):
             super().mousePressEvent(event)
             return
 
+        force_place = self.placing_enabled and bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        hit = None if force_place else self._hit_test(pos)
         if hit is not None:
             self.selected_stamp_id = hit.id
             self.stampSelected.emit(hit.id)
@@ -139,6 +153,12 @@ class PDFPageWidget(QLabel):
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         self.drag_stamp_id = None
         super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self.drag_stamp_id is None and self.preview_rect is not None:
+            self.preview_rect = None
+            self.update()
+        super().leaveEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         if self.placing_enabled and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -197,23 +217,13 @@ class PDFPageWidget(QLabel):
         preview: bool = False,
     ) -> None:
         if kind == "signature":
-            if Path(image_path).is_file():
-                pix = QPixmap()
-                try:
-                    image_bytes = signature_image_bytes_for_pdf(image_path, rotation)
-                except Exception:
-                    image_bytes = b""
-                if image_bytes and pix.loadFromData(image_bytes, "PNG") and not pix.isNull():
-                    painter.drawPixmap(rect.toRect(), pix)
+            pix = signature_pixmap(image_path, rotation) if image_path else None
+            if pix is not None:
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                painter.drawPixmap(rect, pix, QRectF(pix.rect()))
             return
 
-        painter.save()
-        painter.setPen(QColor("#555555") if preview else QColor("#000000"))
-        font = QFont("Helvetica")
-        font.setPixelSize(max(10, int(rect.height() * 0.58)))
-        painter.setFont(font)
-        painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
-        painter.restore()
+        draw_text_stamp(painter, rect, text, "#555555" if preview else "#000000")
 
     def set_preview_size_pdf(self, width: float, height: float) -> None:
         self.preview_size_pdf = QSizeF(width, height)
@@ -248,10 +258,6 @@ class PDFPageWidget(QLabel):
             if self._pdf_rect_to_widget(stamp).contains(pos):
                 return stamp
         return None
-
-    def _delete_selected(self) -> None:
-        if self.selected_stamp_id is not None:
-            self.deleteRequested.emit(self.selected_stamp_id)
 
 
 class PDFView(QScrollArea):

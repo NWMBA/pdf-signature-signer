@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -24,7 +25,7 @@ from PyQt6.QtWidgets import (
 from .. import __build__, __version__
 from ..config import ConfigManager
 from ..models import AppConfig, DocumentState, PlacedStamp
-from ..pdf_service import PDFDocumentService
+from ..pdf_service import PDFDocumentService, signature_stamp_size, text_stamp_size
 from .pdf_view import PDFView
 
 
@@ -86,7 +87,8 @@ class MainWindow(QMainWindow):
         self.preview_pdf_x: float | None = None
         self.preview_pdf_y: float | None = None
         self.current_mode = self.MODE_SIGNATURE
-        self.setWindowTitle(f"Signature Signer {__version__} ({__build__})")
+        self.dirty = False
+        self._update_window_title()
         self.resize(self.config.window_width, self.config.window_height)
 
         self.pdf_view = PDFView()
@@ -97,6 +99,12 @@ class MainWindow(QMainWindow):
         self.pdf_view.scaleAdjustRequested.connect(self.adjust_stamp_scale)
         self.pdf_view.previewPositionChanged.connect(self.update_preview_position)
         self.setCentralWidget(self.pdf_view)
+
+        # One window-level shortcut: per-page shortcuts were ambiguous on
+        # multi-page PDFs, so Qt fired none of them.
+        for key in (QKeySequence.StandardKey.Delete, QKeySequence(Qt.Key.Key_Backspace)):
+            shortcut = QShortcut(key, self)
+            shortcut.activated.connect(self.delete_selected_stamp)
 
         self.status_label = QLabel("Open a PDF to begin")
         self._build_toolbar()
@@ -185,6 +193,7 @@ class MainWindow(QMainWindow):
             self.config.signature_path = path
             self.config.last_open_dir = str(Path(path).parent)
             self.config_manager.save(self.config)
+            self._push_preview_size_to_view()
             self._push_preview_payload_to_view()
             self.status_label.setText(f"Signature: {Path(path).name}")
         elif required:
@@ -200,6 +209,7 @@ class MainWindow(QMainWindow):
         self.config.signer_city = city
         self.config.date_format = date_format
         self.config_manager.save(self.config)
+        self._push_preview_size_to_view()
         self._push_preview_payload_to_view()
         return True
 
@@ -226,13 +236,32 @@ class MainWindow(QMainWindow):
 
     def _stamp_dimensions_pdf(self) -> tuple[float, float]:
         if self.current_mode == self.MODE_SIGNATURE:
-            width = 140.0 * self.stamp_scale
-            height = width * 0.35
-            return width, height
+            return signature_stamp_size(self.config.signature_path, self.stamp_scale, self.stamp_rotation)
+        return text_stamp_size(self._stamp_text_for_mode(self.current_mode), self.stamp_scale)
 
-        width = 180.0 * self.stamp_scale
-        height = 26.0 * self.stamp_scale
-        return width, height
+    def _update_window_title(self) -> None:
+        name = f"{Path(self.state.pdf_path).name} – " if self.state.pdf_path else ""
+        marker = "*" if self.dirty else ""
+        self.setWindowTitle(f"{marker}{name}Signature Signer {__version__} ({__build__})")
+
+    def _set_dirty(self, dirty: bool) -> None:
+        self.dirty = dirty
+        self._update_window_title()
+
+    def _confirm_discard_changes(self) -> bool:
+        """Return True if it is OK to drop the current unsaved stamps."""
+        if not self.dirty or not self.state.stamps:
+            return True
+        response = QMessageBox.question(
+            self,
+            "Unsaved stamps",
+            "You have placed stamps that are not saved. Save them first?",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if response == QMessageBox.StandardButton.Save:
+            return self.save_as()
+        return response == QMessageBox.StandardButton.Discard
 
     def _push_preview_size_to_view(self) -> None:
         width, height = self._stamp_dimensions_pdf()
@@ -262,6 +291,8 @@ class MainWindow(QMainWindow):
             self.open_pdf(path)
 
     def open_pdf(self, path: str) -> None:
+        if not self._confirm_discard_changes():
+            return
         try:
             self.pdf_service.open(path)
         except Exception as exc:
@@ -271,6 +302,7 @@ class MainWindow(QMainWindow):
         self.state = DocumentState(pdf_path=path, page_count=self.pdf_service.page_count(), zoom=self.state.zoom, stamps=[])
         self.config.last_open_dir = str(Path(path).parent)
         self.config_manager.save(self.config)
+        self._set_dirty(False)
         self.render_document()
         self.status_label.setText(f"Opened {Path(path).name} ({self.state.page_count} pages)")
 
@@ -325,8 +357,9 @@ class MainWindow(QMainWindow):
         self.next_stamp_id += 1
         self.state.stamps.append(stamp)
         self.state.selected_stamp_id = stamp.id
+        self._set_dirty(True)
         self.refresh_stamps()
-        self.status_label.setText("Stamp placed. Drag to reposition, Delete to remove.")
+        self.status_label.setText("Stamp placed. Drag to move, Delete to remove, Shift+click to place over a stamp.")
 
     def move_stamp(self, page_index: int, stamp_id: int, pdf_x: float, pdf_y: float) -> None:
         for stamp in self.state.stamps:
@@ -335,6 +368,7 @@ class MainWindow(QMainWindow):
                 stamp.x = max(0.0, min(pdf_x, page_width - stamp.width))
                 stamp.y = max(0.0, min(pdf_y, page_height - stamp.height))
                 self.state.selected_stamp_id = stamp_id
+                self._set_dirty(True)
                 self.refresh_stamps()
                 return
 
@@ -343,10 +377,19 @@ class MainWindow(QMainWindow):
         self.refresh_stamps()
 
     def delete_stamp(self, stamp_id: int) -> None:
-        self.state.stamps = [stamp for stamp in self.state.stamps if stamp.id != stamp_id]
+        remaining = [stamp for stamp in self.state.stamps if stamp.id != stamp_id]
+        if len(remaining) == len(self.state.stamps):
+            return
+        self.state.stamps = remaining
         if self.state.selected_stamp_id == stamp_id:
             self.state.selected_stamp_id = None
+        self._set_dirty(True)
         self.refresh_stamps()
+        self.status_label.setText("Stamp deleted.")
+
+    def delete_selected_stamp(self) -> None:
+        if self.state.selected_stamp_id is not None:
+            self.delete_stamp(self.state.selected_stamp_id)
 
     def on_scale_slider_changed(self, value: int) -> None:
         self.stamp_scale = max(0.2, value / 100.0)
@@ -368,6 +411,14 @@ class MainWindow(QMainWindow):
             for stamp in self.state.stamps:
                 if stamp.id == selected_id:
                     stamp.rotation = (stamp.rotation + 90) % 360
+                    if stamp.kind == self.MODE_SIGNATURE:
+                        # Turn the box with the image (around its centre) instead of squashing it.
+                        cx, cy = stamp.x + stamp.width / 2, stamp.y + stamp.height / 2
+                        stamp.width, stamp.height = stamp.height, stamp.width
+                        page_width, page_height = self.pdf_service.page_size(stamp.page_index)
+                        stamp.x = max(0.0, min(cx - stamp.width / 2, page_width - stamp.width))
+                        stamp.y = max(0.0, min(cy - stamp.height / 2, page_height - stamp.height))
+                    self._set_dirty(True)
                     self.refresh_stamps()
                     self.status_label.setText(f"Selected stamp rotation: {stamp.rotation}°")
                     return
@@ -376,6 +427,7 @@ class MainWindow(QMainWindow):
         self.config.stamp_rotation = self.stamp_rotation
         self.config_manager.save(self.config)
         self.rotate_button.setText(f"Rotate: {self.stamp_rotation}°")
+        self._push_preview_size_to_view()
         self._push_preview_payload_to_view()
         self.status_label.setText(f"New stamp rotation: {self.stamp_rotation}°")
 
@@ -397,24 +449,24 @@ class MainWindow(QMainWindow):
         self.render_document()
         self.status_label.setText(f"Zoom: {self.state.zoom:.2f}x")
 
-    def save_as(self) -> None:
+    def save_as(self) -> bool:
         if not self.state.pdf_path:
             QMessageBox.information(self, "No PDF", "Open a PDF first.")
-            return
+            return False
         source = Path(self.state.pdf_path)
         default_name = default_signed_path(source)
         path, _ = QFileDialog.getSaveFileName(self, "Save signed PDF", str(default_name), "PDF Files (*.pdf)")
         if not path:
-            return
-        self._save_to_path(path)
+            return False
+        return self._save_to_path(path)
 
-    def save_default(self) -> None:
+    def save_default(self) -> bool:
         if not self.state.pdf_path:
             QMessageBox.information(self, "No PDF", "Open a PDF first.")
-            return
+            return False
         source = Path(self.state.pdf_path)
         default_path = default_signed_path(source)
-        self._save_to_path(str(default_path))
+        return self._save_to_path(str(default_path))
 
     def save_overwrite(self) -> None:
         if not self.state.pdf_path:
@@ -429,15 +481,32 @@ class MainWindow(QMainWindow):
         if response == QMessageBox.StandardButton.Yes:
             self._save_to_path(self.state.pdf_path)
 
-    def _save_to_path(self, path: str) -> None:
+    def _save_to_path(self, path: str) -> bool:
+        overwriting = Path(path).resolve() == Path(self.state.pdf_path).resolve()
         try:
             self.pdf_service.save_with_stamps(path, self.state.stamps)
         except Exception as exc:
             QMessageBox.critical(self, "Save failed", str(exc))
-            return
+            if overwriting:
+                # The service reopens the file even on failure; make sure the view matches it.
+                self.render_document()
+            return False
+
+        if overwriting:
+            # The stamps are now part of the open PDF. Keeping them as editable
+            # stamps would draw them a second time on the next save.
+            self.state.stamps = []
+            self.state.selected_stamp_id = None
+            self.state.page_count = self.pdf_service.page_count()
+            self.render_document()
+        self._set_dirty(False)
         self.status_label.setText(f"Saved {Path(path).name}")
+        return True
 
     def closeEvent(self, event) -> None:
+        if not self._confirm_discard_changes():
+            event.ignore()
+            return
         self.config.window_width = self.width()
         self.config.window_height = self.height()
         self.config_manager.save(self.config)
